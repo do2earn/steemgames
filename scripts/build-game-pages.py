@@ -43,7 +43,9 @@ def fetch_games() -> list[dict]:
             raise RuntimeError(f"Games API returned HTTP {response.status}")
         payload = json.loads(response.read().decode("utf-8"))
 
-    games = payload.get("games") if isinstance(payload, dict) else None
+    if not isinstance(payload, dict) or payload.get("success") is not True:
+        raise RuntimeError("Games API response is missing success=true; refusing to publish.")
+    games = payload.get("games")
     if not isinstance(games, list) or not games:
         raise RuntimeError("Games API returned no usable 'games' array; refusing to publish an empty directory.")
 
@@ -226,6 +228,58 @@ def update_sitemap(games: list[dict]) -> None:
     )
 
 
+def validate_sitemap(games: list[dict]) -> int:
+    """Fail the Pages build if sitemap XML and generated canonical routes disagree."""
+    sitemap_path = OUTPUT / "sitemap.xml"
+    namespace = "http://www.sitemaps.org/schemas/sitemap/0.9"
+    try:
+        root = ET.parse(sitemap_path).getroot()
+    except (ET.ParseError, OSError) as exc:
+        raise RuntimeError(f"Generated sitemap.xml cannot be parsed: {exc}") from exc
+
+    if root.tag != f"{{{namespace}}}urlset":
+        raise RuntimeError("Generated sitemap.xml has an invalid sitemap namespace or root element.")
+
+    locations = [
+        (node.findtext(f"{{{namespace}}}loc") or "").strip()
+        for node in root.findall(f"{{{namespace}}}url")
+    ]
+    expected_urls = {
+        SITE + "/",
+        SITE + "/about.html",
+        SITE + "/faq.html",
+        *[f"{SITE}/games/{game['_slug']}/" for game in games],
+    }
+    if len(locations) != len(expected_urls):
+        raise RuntimeError(
+            f"Sitemap URL count mismatch: expected {len(expected_urls)}, found {len(locations)}."
+        )
+    if any(not url for url in locations):
+        raise RuntimeError("Generated sitemap.xml contains an empty <loc>.")
+    if len(locations) != len(set(locations)):
+        raise RuntimeError("Generated sitemap.xml contains duplicate URLs.")
+    if set(locations) != expected_urls:
+        missing = sorted(expected_urls - set(locations))
+        unexpected = sorted(set(locations) - expected_urls)
+        raise RuntimeError(f"Sitemap URLs do not match current routes. Missing: {missing}; unexpected: {unexpected}")
+
+    for url in locations:
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme != "https" or parsed.netloc != "steemgames.do2earn.dev" or parsed.query or parsed.fragment:
+            raise RuntimeError(f"Invalid canonical sitemap URL: {url}")
+
+    for game in games:
+        page_path = OUTPUT / "games" / game["_slug"] / "index.html"
+        if not page_path.is_file():
+            raise RuntimeError(f"Generated game page is missing: {page_path}")
+        page = page_path.read_text(encoding="utf-8")
+        canonical = f'<link rel="canonical" href="{SITE}/games/{game["_slug"]}/">'
+        if canonical not in page:
+            raise RuntimeError(f"Canonical URL missing or mismatched for game: {game['game_name']!r}")
+
+    return len(locations)
+
+
 def ignore_build_files(directory: str, names: list[str]) -> set[str]:
     """Exclude repository/build internals without pruning nested app assets."""
     ignored = {
@@ -258,9 +312,10 @@ def main() -> int:
         target.write_text(page, encoding="utf-8")
 
     update_sitemap(games)
+    sitemap_count = validate_sitemap(games)
     print(f"Generated {len(games)} SEO-ready game pages in the Pages build artifact.")
+    print(f"Validated sitemap.xml: {sitemap_count} unique canonical URLs ({len(games)} game pages + 3 site pages).")
     print("Generated games/ files are build output only and are not committed to the source repository.")
-    print("Updated sitemap.xml from the live games API.")
     return 0
 
 
