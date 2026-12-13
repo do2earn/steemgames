@@ -2,7 +2,8 @@ import { refreshDueGameStats } from "./game-stats.js";
 
 const ALLOWED_ORIGINS = new Set([
   "https://steemgames.do2earn.dev",
-  "https://do2earn.github.io"
+  "https://do2earn.github.io",
+  "https://do2earn.dev"
 ]);
 
 function corsHeaders(request) {
@@ -143,6 +144,16 @@ export default {
         return json(request, {
           success: true,
           account: account || { Username: username, D2E: 0 }
+        });
+      }
+
+      if (url.pathname === "/api/platforms" && request.method === "GET") {
+        const result = await env.DB.prepare(
+          "SELECT id, pids, name, logo, url, type, features, developers, curators, community, socials, is_active, posts, authors, period_start, period_end, updated_at FROM steemplatforms WHERE is_active = 1 ORDER BY name COLLATE NOCASE ASC"
+        ).all();
+        return json(request, {
+          success: true,
+          platforms: result.results || []
         });
       }
 
