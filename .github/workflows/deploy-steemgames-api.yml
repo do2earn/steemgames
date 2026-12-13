@@ -57,3 +57,9 @@ jobs:
             "$base/api/stats" -o /tmp/steemgames-stats.json
           jq -e '.success == true and (.stats | type == "object")' /tmp/steemgames-stats.json >/dev/null
           jq . /tmp/steemgames-stats.json
+
+          echo "Checking /api/platforms..."
+          curl --fail --silent --show-error --retry 5 --retry-delay 5 --retry-all-errors \
+            "$base/api/platforms" -o /tmp/steem-platforms.json
+          jq -e '.success == true and (.platforms | type == "array") and (.platforms | length > 0) and all(.platforms[]; .is_active == 1 and (.id | type == "number") and (.name | type == "string") and (.pids | type == "string"))' /tmp/steem-platforms.json >/dev/null
+          jq '{success, platform_count: (.platforms | length), platforms: [.platforms[] | {id, name, type, is_active}]}' /tmp/steem-platforms.json
