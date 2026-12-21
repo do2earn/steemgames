@@ -87,7 +87,7 @@ async function generateSteemPlatformReport(db) {
   const endMs = Date.now();
   const startMs = endMs - 24 * 60 * 60 * 1000;
   const platformsResult = await db.prepare(
-    "SELECT id, pids, name FROM steemplatforms WHERE is_active = 1 ORDER BY name COLLATE NOCASE ASC"
+    "SELECT id, pids, name, url, logo, type FROM steemplatforms WHERE is_active = 1 ORDER BY name COLLATE NOCASE ASC"
   ).all();
   const platforms = platformsResult.results || [];
   if (!platforms.length) throw Error("NO_ACTIVE_PLATFORMS");
@@ -171,7 +171,7 @@ async function generateSteemPlatformReport(db) {
     scanned_posts: scanned,
     platforms: platforms.map(platform => {
       const value = counts.get(Number(platform.id));
-      return { id: Number(platform.id), name: platform.name, posts: value.posts, authors: value.authors.size };
+      return { id: Number(platform.id), name: platform.name, url: platform.url, logo: platform.logo, type: platform.type, posts: value.posts, authors: value.authors.size };
     })
   };
 }
