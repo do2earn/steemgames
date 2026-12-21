@@ -274,10 +274,12 @@ async function generateSteemPlatformReport(db, onProgress = () => {}) {
   onProgress(8, "Loaded active platform records and their database PID lists.");
 
   const pidOwners = new Map();
+  const pidEntries = [];
   for (const platform of platforms) {
     for (const pid of decodePlatformPids(platform.pids)) {
       const normalized = normalizeSteemApp(pid);
       if (!normalized) continue;
+      pidEntries.push({ platform_id: Number(platform.id), pid: normalized });
       if (pidOwners.has(normalized) && pidOwners.get(normalized) !== Number(platform.id)) {
         pidOwners.set(normalized, null);
       } else if (!pidOwners.has(normalized)) {
@@ -287,6 +289,12 @@ async function generateSteemPlatformReport(db, onProgress = () => {}) {
   }
 
   const counts = new Map(platforms.map(platform => [Number(platform.id), { posts: 0, authors: new Set() }]));
+  const seenFeedPosts = new Set();
+  let contentMethodConflicts = 0;
+  let ambiguousPlatformSignals = 0;
+  let unmatchedContentRows = 0;
+  let duplicateFeedRows = 0;
+  let bodyColumnAvailable = null;
   const diagnosticPlatforms = new Map(platforms.map(platform => [Number(platform.id), {
     id: Number(platform.id), name: platform.name, matched_rows: 0,
     root_posts: 0, replies: 0, unknown_parent_type: 0
@@ -323,6 +331,8 @@ async function generateSteemPlatformReport(db, onProgress = () => {}) {
     const indexOf = key => Number.isInteger(cols[key]) ? cols[key] : null;
     const createdIndex = indexOf("created"), authorIndex = indexOf("author"), metadataIndex = indexOf("json_metadata");
     const parentAuthorIndex = indexOf("parent_author"), permlinkIndex = indexOf("permlink");
+    const bodyIndex = indexOf("body");
+    bodyColumnAvailable = bodyIndex !== null;
     parentAuthorColumnAvailable = parentAuthorIndex !== null;
     if (createdIndex === null || authorIndex === null || metadataIndex === null) throw Error("STEEMWORLD_REQUIRED_COLUMNS_MISSING");
 
@@ -334,8 +344,12 @@ async function generateSteemPlatformReport(db, onProgress = () => {}) {
       oldestInPage = Math.min(oldestInPage, createdMs);
       if (createdMs < startMs || createdMs > endMs) continue;
 
-      inWindowRows++;
       const author = String(row[authorIndex] || "").trim().replace(/^@+/, "").toLowerCase();
+      const permlink = permlinkIndex === null ? "" : String(row[permlinkIndex] || "").trim();
+      const postKey = author && permlink ? author + "/" + permlink : "";
+      if (postKey && seenFeedPosts.has(postKey)) { duplicateFeedRows++; continue; }
+      if (postKey) seenFeedPosts.add(postKey);
+      inWindowRows++;
       const parentAuthor = parentAuthorIndex === null ? null : String(row[parentAuthorIndex] || "").trim();
       const contentType = parentAuthorIndex === null ? "unknown" : (parentAuthor ? "reply" : "root");
       if (contentType === "root") rootPosts++;
@@ -395,10 +409,26 @@ async function generateSteemPlatformReport(db, onProgress = () => {}) {
         }
       }
 
-      // Preserve the existing published-counting behavior during this audit.
+      // Main report attribution uses database PID signals from JSON metadata and body.
+      // Conflicting methods and multi-platform matches are deliberately excluded.
       if (!/^[a-z][a-z0-9.-]{1,14}[a-z0-9]$/.test(author)) continue;
-      const platformId = pidOwners.get(app);
-      if (!app || !platformId) continue;
+      const metadataText = metadata && typeof metadata === "object" ? collectJsonStrings(metadata).join(" ") : "";
+      const bodyText = bodyIndex === null ? "" : String(row[bodyIndex] || "");
+      const metadataHits = new Set();
+      const bodyHits = new Set();
+      for (const entry of pidEntries) {
+        if (platformPidMatchesText(metadataText, entry.pid)) metadataHits.add(entry.platform_id);
+        if (bodyText && platformPidMatchesText(bodyText, entry.pid)) bodyHits.add(entry.platform_id);
+      }
+      const metadataHasSignal = metadataHits.size > 0;
+      const bodyHasSignal = bodyHits.size > 0;
+      const methodsDisagree = metadataHasSignal && bodyHasSignal &&
+        (metadataHits.size !== bodyHits.size || [...metadataHits].some(id => !bodyHits.has(id)));
+      if (methodsDisagree) { contentMethodConflicts++; continue; }
+      const resolvedHits = metadataHasSignal ? metadataHits : bodyHits;
+      if (resolvedHits.size > 1) { ambiguousPlatformSignals++; continue; }
+      if (resolvedHits.size === 0) { unmatchedContentRows++; continue; }
+      const platformId = [...resolvedHits][0];
       const bucket = counts.get(platformId);
       if (!bucket) continue;
       bucket.posts++;
@@ -451,6 +481,15 @@ async function generateSteemPlatformReport(db, onProgress = () => {}) {
       missing_app_rows: missingAppRows,
       invalid_metadata_rows: invalidMetadataRows,
       parent_author_column_available: parentAuthorColumnAvailable,
+      body_column_available: bodyColumnAvailable,
+      content_attribution: {
+        method: "database PID matching across JSON metadata and body",
+        body_signal_available: bodyColumnAvailable === true,
+        conflicts_excluded: contentMethodConflicts,
+        ambiguous_rows_excluded: ambiguousPlatformSignals,
+        unmatched_rows: unmatchedContentRows,
+        duplicate_posts_skipped: duplicateFeedRows
+      },
       platforms: [...diagnosticPlatforms.values()],
       apps: [...appStats.values()].sort((a, b) => b.rows - a.rows).slice(0, 40),
       speem_samples: speemSamples,
