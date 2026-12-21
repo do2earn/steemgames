@@ -119,6 +119,7 @@ async function generateSteemPlatformReport(db, onProgress = () => {}) {
   let unknownParentRows = 0;
   let missingAppRows = 0;
   let invalidMetadataRows = 0;
+  let parentAuthorColumnAvailable = null;
   const limit = 1000;
   const maxPages = 20;
   const scanDeadline = Date.now() + 25000;
@@ -141,6 +142,7 @@ async function generateSteemPlatformReport(db, onProgress = () => {}) {
     const indexOf = key => Number.isInteger(cols[key]) ? cols[key] : null;
     const createdIndex = indexOf("created"), authorIndex = indexOf("author"), metadataIndex = indexOf("json_metadata");
     const parentAuthorIndex = indexOf("parent_author"), permlinkIndex = indexOf("permlink");
+    parentAuthorColumnAvailable = parentAuthorIndex !== null;
     if (createdIndex === null || authorIndex === null || metadataIndex === null) throw Error("STEEMWORLD_REQUIRED_COLUMNS_MISSING");
 
     let oldestInPage = Infinity;
@@ -261,7 +263,7 @@ async function generateSteemPlatformReport(db, onProgress = () => {}) {
       unknown_parent_type: unknownParentRows,
       missing_app_rows: missingAppRows,
       invalid_metadata_rows: invalidMetadataRows,
-      parent_author_column_available: Object.prototype.hasOwnProperty.call(platformsResult.results?.[0] || {}, "parent_author"),
+      parent_author_column_available: parentAuthorColumnAvailable,
       platforms: [...diagnosticPlatforms.values()],
       apps: [...appStats.values()].sort((a, b) => b.rows - a.rows).slice(0, 40),
       speem_samples: speemSamples
