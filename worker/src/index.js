@@ -148,7 +148,7 @@ function platformPidMatchesPublisherContext(text, pid) {
   const value = String(text || "");
   const needle = String(pid || "").trim();
   if (!needle || needle.length < 3) return false;
-  const escaped = needle.replace(/[.*+?^\${}()|[\]\\]/g, "\\function collectJsonStrings(value, output = []) {
+  const escaped = needle.replace(/[.*+?^\${}()|[\]\\]/g, "\\$&");
   if (typeof value === "string") output.push(value);
   else if (Array.isArray(value)) for (const item of value) collectJsonStrings(item, output);
   else if (value && typeof value === "object") for (const item of Object.values(value)) collectJsonStrings(item, output);
@@ -182,7 +182,7 @@ function classifyPlatformSignals(metadata, body, pidEntries) {
   const methodConflict = (appHits.size > 0 && bodyPublisherHits.size > 0 &&
       (appHits.size !== bodyPublisherHits.size || [...appHits].some(id => !bodyPublisherHits.has(id)))) ||
     (appHits.size === 0 && metadataOtherHits.size > 0 && bodyPublisherHits.size > 0 &&
-      (metadataOtherHits.size !== bodyPublisherHits.size || [...metadataOtherHits].some(id => !bodyPublisherHits.has(id)));
+      (metadataOtherHits.size !== bodyPublisherHits.size || [...metadataOtherHits].some(id => !bodyPublisherHits.has(id))));
   const resolvedHits = appHits.size ? appHits : bodyPublisherHits.size ? bodyPublisherHits : metadataOtherHits;
   let attributionStatus = "unmatched";
   let platformId = null;
