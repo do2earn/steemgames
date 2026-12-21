@@ -34,6 +34,151 @@ async function verifyVoteSignature(username, gameId, message, signature) {
  for(const endpoint of ["https://api.steemit.com","https://api.justyy.com","https://steemd.steemworld.org"]){try{const response=await fetch(endpoint,{method:"POST",headers:{"Content-Type":"application/json"},body:rpcBody,signal:AbortSignal.timeout(7000)});const result=await response.json();if(result?.result?.valid===true)return true}catch{}}
  return false;
 }
+
+function decodePlatformPids(value) {
+  if (Array.isArray(value)) return value.map(item => String(item).trim()).filter(Boolean);
+  if (typeof value !== "string" || !value.trim()) return [];
+  try {
+    const parsed = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed.map(item => String(item).trim()).filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+}
+
+function normalizeSteemApp(value) {
+  return String(value || "").split("/")[0].trim().toLowerCase();
+}
+
+async function verifyPlatformReportRequest(body) {
+  const username = String(body?.username || "").trim().toLowerCase();
+  const message = body?.message;
+  const signature = body?.signature;
+  const payload = body?.payload;
+  if (username !== "do2earn" || !payload || typeof payload !== "object" || Array.isArray(payload) ||
+      typeof message !== "string" || message.length > 8192 || typeof signature !== "string" || signature.length > 256 || !signature) return null;
+  const lines = message.split("\n");
+  const timestamp = Number(lines[3]?.replace("Timestamp: ", ""));
+  const nonce = lines[4]?.replace("Nonce: ", "");
+  const signedPayloadHex = lines[5]?.replace("Payload: ", "");
+  if (lines.length !== 6 || lines[0] !== "Do2Earn Admin Request" ||
+      lines[1] !== "Account: do2earn" || lines[2] !== "Scope: steem-platforms-report" ||
+      !Number.isFinite(timestamp) || Math.abs(Date.now() - timestamp) > 5 * 60 * 1000 ||
+      !/^[a-f0-9-]{16,}$/i.test(nonce || "") || !/^[a-f0-9]+$/i.test(signedPayloadHex || "")) return null;
+  const payloadHex = [...new TextEncoder().encode(JSON.stringify(payload))].map(byte => byte.toString(16).padStart(2, "0")).join("");
+  if (payloadHex !== signedPayloadHex.toLowerCase()) return null;
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(message));
+  const hash = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, "0")).join("");
+  const rpcBody = JSON.stringify({ jsonrpc: "2.0", method: "database_api.verify_signatures",
+    params: { hash, signatures: [signature], required_owner: [], required_active: [],
+      required_posting: ["do2earn"], required_other: [] }, id: 1 });
+  for (const endpoint of ["https://api.steemit.com", "https://api.justyy.com", "https://steemd.steemworld.org"]) {
+    try {
+      const response = await fetch(endpoint, { method: "POST", headers: { "Content-Type": "application/json" },
+        body: rpcBody, signal: AbortSignal.timeout(7000) });
+      const result = await response.json();
+      if (result?.result?.valid === true) return { nonce };
+    } catch {}
+  }
+  return null;
+}
+
+async function generateSteemPlatformReport(db) {
+  const endMs = Date.now();
+  const startMs = endMs - 24 * 60 * 60 * 1000;
+  const platformsResult = await db.prepare(
+    "SELECT id, pids, name, url, logo, type FROM steemplatforms WHERE is_active = 1 ORDER BY name COLLATE NOCASE ASC"
+  ).all();
+  const platforms = platformsResult.results || [];
+  if (!platforms.length) throw Error("NO_ACTIVE_PLATFORMS");
+
+  const pidOwners = new Map();
+  for (const platform of platforms) {
+    for (const pid of decodePlatformPids(platform.pids)) {
+      const normalized = normalizeSteemApp(pid);
+      if (!normalized) continue;
+      if (pidOwners.has(normalized) && pidOwners.get(normalized) !== Number(platform.id)) {
+        pidOwners.set(normalized, null);
+      } else if (!pidOwners.has(normalized)) {
+        pidOwners.set(normalized, Number(platform.id));
+      }
+    }
+  }
+
+  const counts = new Map(platforms.map(platform => [Number(platform.id), { posts: 0, authors: new Set() }]));
+  const limit = 1000;
+  const maxPages = 20;
+  const scanDeadline = Date.now() + 25000;
+  let offset = 0;
+  let scanned = 0;
+  let finished = false;
+
+  for (let page = 0; page < maxPages; page++) {
+    const remainingMs = scanDeadline - Date.now();
+    if (remainingMs <= 0) throw Error("STEEMWORLD_SCAN_TIMEOUT");
+    const endpoint = "https://sds.steemworld.org/feeds_api/getActivePostsByCreated/null/0/" + limit + "/" + offset;
+    const response = await fetch(endpoint, { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(Math.min(10000, remainingMs)) });
+    if (!response.ok) throw Error("STEEMWORLD_HTTP_" + response.status);
+    const data = await response.json();
+    const result = data?.result;
+    const rows = Array.isArray(result?.rows) ? result.rows : null;
+    const cols = result?.cols;
+    if (!rows || !cols || typeof cols !== "object") throw Error("STEEMWORLD_INVALID_RESPONSE");
+    if (!rows.length) { finished = true; break; }
+    const indexOf = key => Number.isInteger(cols[key]) ? cols[key] : null;
+    const createdIndex = indexOf("created"), authorIndex = indexOf("author"), metadataIndex = indexOf("json_metadata");
+    if (createdIndex === null || authorIndex === null || metadataIndex === null) throw Error("STEEMWORLD_REQUIRED_COLUMNS_MISSING");
+
+    let oldestInPage = Infinity;
+    for (const row of rows) {
+      const createdRaw = Number(row[createdIndex]);
+      const createdMs = createdRaw > 0 && createdRaw < 1000000000000 ? createdRaw * 1000 : createdRaw;
+      if (!Number.isFinite(createdMs) || createdMs <= 0) continue;
+      oldestInPage = Math.min(oldestInPage, createdMs);
+      if (createdMs < startMs || createdMs > endMs) continue;
+
+      const author = String(row[authorIndex] || "").trim().replace(/^@+/, "").toLowerCase();
+      if (!/^[a-z][a-z0-9.-]{1,14}[a-z0-9]$/.test(author)) continue;
+      let metadata = row[metadataIndex];
+      if (typeof metadata === "string") {
+        try { metadata = JSON.parse(metadata); } catch { continue; }
+      }
+      const app = normalizeSteemApp(metadata?.app);
+      const platformId = pidOwners.get(app);
+      if (!app || !platformId) continue;
+      const bucket = counts.get(platformId);
+      if (!bucket) continue;
+      bucket.posts++;
+      bucket.authors.add(author);
+    }
+    scanned += rows.length;
+    offset += rows.length;
+    if (oldestInPage < startMs || rows.length < limit) { finished = true; break; }
+  }
+
+  if (!finished) throw Error("STEEMWORLD_SCAN_LIMIT_REACHED");
+  const periodStart = new Date(startMs).toISOString();
+  const periodEnd = new Date(endMs).toISOString();
+  const updates = platforms.map(platform => {
+    const value = counts.get(Number(platform.id));
+    return db.prepare(
+      "UPDATE steemplatforms SET posts = ?, authors = ?, period_start = ?, period_end = ?, updated_at = datetime('now') WHERE id = ?"
+    ).bind(value.posts, value.authors.size, periodStart, periodEnd, Number(platform.id));
+  });
+  await db.batch(updates);
+  return {
+    period_start: periodStart,
+    period_end: periodEnd,
+    source: "SteemWorld getActivePostsByCreated",
+    coverage: "active posts only",
+    scanned_posts: scanned,
+    platforms: platforms.map(platform => {
+      const value = counts.get(Number(platform.id));
+      return { id: Number(platform.id), name: platform.name, url: platform.url, logo: platform.logo, type: platform.type, posts: value.posts, authors: value.authors.size };
+    })
+  };
+}
+
 async function ensureVoteHistoryTable(db){await db.prepare("CREATE TABLE IF NOT EXISTS steemgames_votes (game_id INTEGER NOT NULL, username TEXT NOT NULL, vote_date TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')), UNIQUE(game_id, username, vote_date))").run();}
 export default {
   async fetch(request, env) {
@@ -131,6 +276,38 @@ export default {
         if (!result.meta?.changes) return json(request, { success: false, error: "GAME_NOT_FOUND" }, 404);
         const game = await env.DB.prepare("SELECT id, game_name, game_logo, points, posts, votes, users, tag, developer, genres, about, website_url, is_active, created_at, updated_at, stats_synced_at FROM steemgames WHERE id = ?").bind(Number(gameId)).first();
         return json(request, { success: true, game });
+      }
+
+
+      if (url.pathname === "/api/admin/platform-report" && request.method === "POST") {
+        let body;
+        try { body = await request.json(); } catch { return json(request, { success: false, error: "INVALID_JSON" }, 400); }
+        if (!body?.payload || typeof body.payload !== "object" || Array.isArray(body.payload) ||
+            body.payload.action !== "generate" || body.payload.period_hours !== 24 ||
+            Object.keys(body.payload).length !== 2) {
+          return json(request, { success: false, error: "INVALID_REPORT_PAYLOAD" }, 400);
+        }
+        const verified = await verifyPlatformReportRequest(body);
+        if (!verified) return json(request, { success: false, error: "ADMIN_SIGNATURE_INVALID" }, 403);
+        await env.DB.prepare(
+          "CREATE TABLE IF NOT EXISTS steemplatform_report_nonces (nonce TEXT PRIMARY KEY, created_at TEXT NOT NULL DEFAULT (datetime('now')))"
+        ).run();
+        await env.DB.prepare("DELETE FROM steemplatform_report_nonces WHERE created_at < datetime('now', '-1 day')").run();
+        const nonceResult = await env.DB.prepare(
+          "INSERT OR IGNORE INTO steemplatform_report_nonces (nonce) VALUES (?)"
+        ).bind(verified.nonce).run();
+        if (Number(nonceResult.meta?.changes || 0) !== 1) {
+          return json(request, { success: false, error: "ADMIN_REQUEST_REPLAYED" }, 409);
+        }
+        let report;
+        try {
+          report = await generateSteemPlatformReport(env.DB);
+        } catch (error) {
+          const code = error instanceof Error ? error.message : "PLATFORM_REPORT_FAILED";
+          console.error("Steem Platforms report generation failed", { code });
+          return json(request, { success: false, error: code }, 502);
+        }
+        return json(request, { success: true, report });
       }
 
       if (url.pathname === "/api/account") {
