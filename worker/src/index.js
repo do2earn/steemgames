@@ -83,7 +83,7 @@ async function verifyPlatformReportRequest(body) {
   return null;
 }
 
-async function auditReferenceSpeemPost(feedSamples, startMs, endMs) {
+async function auditReferenceSpeemPost(feedKeys, startMs, endMs) {
   const author = "aviral123";
   const permlink = "steem-video-i-ground-the-lentils-in-the-machine";
   const endpoint = "https://sds.steemworld.org/posts_api/getPost/" +
@@ -109,8 +109,7 @@ async function auditReferenceSpeemPost(feedSamples, startMs, endMs) {
       : Date.parse(String(createdValue || ""));
     const rawApp = String(metadata?.app || "").trim();
     const inWindow = Number.isFinite(createdMs) && createdMs >= startMs && createdMs <= endMs;
-    const inFeed = feedSamples.some(item => String(item.author || "").toLowerCase() === author &&
-      String(item.permlink || "") === permlink);
+    const inFeed = feedKeys.has(author + "/" + permlink);
     return {
       status: "ok",
       author: String(post.author || author),
@@ -157,6 +156,7 @@ async function generateSteemPlatformReport(db, onProgress = () => {}) {
   }]));
   const appStats = new Map();
   const speemSamples = [];
+  const speemFeedKeys = new Set();
   let inWindowRows = 0;
   let rootPosts = 0;
   let replies = 0;
@@ -243,6 +243,10 @@ async function generateSteemPlatformReport(db, onProgress = () => {}) {
             else platformDiagnostic.unknown_parent_type++;
           }
         }
+        if (app === "speem" && author && permlinkIndex !== null) {
+          const feedPermlink = String(row[permlinkIndex] || "");
+          if (feedPermlink) speemFeedKeys.add(author + "/" + feedPermlink);
+        }
         if (app === "speem" && speemSamples.length < 10) {
           speemSamples.push({
             author: author || null,
@@ -272,7 +276,7 @@ async function generateSteemPlatformReport(db, onProgress = () => {}) {
   }
 
   if (!finished) throw Error("STEEMWORLD_SCAN_LIMIT_REACHED");
-  const referenceSpeemPost = await auditReferenceSpeemPost(speemSamples, startMs, endMs);
+  const referenceSpeemPost = await auditReferenceSpeemPost(speemFeedKeys, startMs, endMs);
   const periodStart = new Date(startMs).toISOString();
   const periodEnd = new Date(endMs).toISOString();
   onProgress(70, "The 24-hour feed scan is complete. Saving platform statistics to D1.");
