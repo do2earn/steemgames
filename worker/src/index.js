@@ -56,7 +56,7 @@ async function verifyPlatformReportRequest(body) {
   const signature = body?.signature;
   const payload = body?.payload;
   if (username !== "do2earn" || !payload || typeof payload !== "object" || Array.isArray(payload) ||
-      typeof message !== "string" || typeof signature !== "string" || !signature) return null;
+      typeof message !== "string" || message.length > 8192 || typeof signature !== "string" || signature.length > 256 || !signature) return null;
   const lines = message.split("\n");
   const timestamp = Number(lines[3]?.replace("Timestamp: ", ""));
   const nonce = lines[4]?.replace("Nonce: ", "");
@@ -282,12 +282,13 @@ export default {
       if (url.pathname === "/api/admin/platform-report" && request.method === "POST") {
         let body;
         try { body = await request.json(); } catch { return json(request, { success: false, error: "INVALID_JSON" }, 400); }
-        const verified = await verifyPlatformReportRequest(body);
-        if (!verified) return json(request, { success: false, error: "ADMIN_SIGNATURE_INVALID" }, 403);
-        if (body.payload?.action !== "generate" || body.payload?.period_hours !== 24 ||
+        if (!body?.payload || typeof body.payload !== "object" || Array.isArray(body.payload) ||
+            body.payload.action !== "generate" || body.payload.period_hours !== 24 ||
             Object.keys(body.payload).length !== 2) {
           return json(request, { success: false, error: "INVALID_REPORT_PAYLOAD" }, 400);
         }
+        const verified = await verifyPlatformReportRequest(body);
+        if (!verified) return json(request, { success: false, error: "ADMIN_SIGNATURE_INVALID" }, 403);
         await env.DB.prepare(
           "CREATE TABLE IF NOT EXISTS steemplatform_report_nonces (nonce TEXT PRIMARY KEY, created_at TEXT NOT NULL DEFAULT (datetime('now')))"
         ).run();
