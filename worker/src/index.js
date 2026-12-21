@@ -83,6 +83,49 @@ async function verifyPlatformReportRequest(body) {
   return null;
 }
 
+async function auditReferenceSpeemPost(feedKeys, startMs, endMs) {
+  const author = "aviral123";
+  const permlink = "steem-video-i-ground-the-lentils-in-the-machine";
+  const endpoint = "https://sds.steemworld.org/posts_api/getPost/" +
+    encodeURIComponent(author) + "/" + encodeURIComponent(permlink) + "/false";
+  try {
+    const response = await fetch(endpoint, { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(7000) });
+    if (!response.ok) return { status: "http_error", http_status: response.status };
+    const data = await response.json();
+    const result = data?.result;
+    const cols = result?.cols;
+    const row = Array.isArray(result?.rows) ? result.rows[0] : null;
+    let post = result && !Array.isArray(result) && !cols ? result : null;
+    if (row && cols && typeof cols === "object") {
+      const value = key => Number.isInteger(cols[key]) ? row[cols[key]] : undefined;
+      post = { author: value("author"), permlink: value("permlink"), created: value("created"), json_metadata: value("json_metadata"), parent_author: value("parent_author") };
+    }
+    if (!post || typeof post !== "object") return { status: "not_found_or_unrecognized_response" };
+    let metadata = post.json_metadata;
+    if (typeof metadata === "string") { try { metadata = JSON.parse(metadata); } catch { metadata = null; } }
+    const createdValue = post.created;
+    const createdMs = typeof createdValue === "number"
+      ? (createdValue < 1000000000000 ? createdValue * 1000 : createdValue)
+      : Date.parse(String(createdValue || ""));
+    const rawApp = String(metadata?.app || "").trim();
+    const inWindow = Number.isFinite(createdMs) && createdMs >= startMs && createdMs <= endMs;
+    const inFeed = feedKeys.has(author + "/" + permlink);
+    return {
+      status: "ok",
+      author: String(post.author || author),
+      permlink: String(post.permlink || permlink),
+      created: Number.isFinite(createdMs) ? new Date(createdMs).toISOString() : (createdValue || null),
+      in_reporting_window: inWindow,
+      app: rawApp || null,
+      normalized_app: normalizeSteemApp(rawApp) || null,
+      parent_author: post.parent_author ?? null,
+      present_in_active_feed_samples: inFeed
+    };
+  } catch (error) {
+    return { status: "request_failed", error: error instanceof Error ? error.message : "unknown" };
+  }
+}
+
 async function generateSteemPlatformReport(db, onProgress = () => {}) {
   const endMs = Date.now();
   const startMs = endMs - 24 * 60 * 60 * 1000;
@@ -113,6 +156,7 @@ async function generateSteemPlatformReport(db, onProgress = () => {}) {
   }]));
   const appStats = new Map();
   const speemSamples = [];
+  const speemFeedKeys = new Set();
   let inWindowRows = 0;
   let rootPosts = 0;
   let replies = 0;
@@ -199,6 +243,10 @@ async function generateSteemPlatformReport(db, onProgress = () => {}) {
             else platformDiagnostic.unknown_parent_type++;
           }
         }
+        if (app === "speem" && author && permlinkIndex !== null) {
+          const feedPermlink = String(row[permlinkIndex] || "");
+          if (feedPermlink) speemFeedKeys.add(author + "/" + feedPermlink);
+        }
         if (app === "speem" && speemSamples.length < 10) {
           speemSamples.push({
             author: author || null,
@@ -228,6 +276,7 @@ async function generateSteemPlatformReport(db, onProgress = () => {}) {
   }
 
   if (!finished) throw Error("STEEMWORLD_SCAN_LIMIT_REACHED");
+  const referenceSpeemPost = await auditReferenceSpeemPost(speemFeedKeys, startMs, endMs);
   const periodStart = new Date(startMs).toISOString();
   const periodEnd = new Date(endMs).toISOString();
   onProgress(70, "The 24-hour feed scan is complete. Saving platform statistics to D1.");
@@ -266,7 +315,8 @@ async function generateSteemPlatformReport(db, onProgress = () => {}) {
       parent_author_column_available: parentAuthorColumnAvailable,
       platforms: [...diagnosticPlatforms.values()],
       apps: [...appStats.values()].sort((a, b) => b.rows - a.rows).slice(0, 40),
-      speem_samples: speemSamples
+      speem_samples: speemSamples,
+      reference_speem_post: referenceSpeemPost
     }
   };
 }
