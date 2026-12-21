@@ -257,7 +257,7 @@ async function auditPlatformContentSignals(platforms, startMs, endMs) {
 
   return {
     source: "condenser_api.get_discussions_by_created",
-    status: errors.length ? "partial_or_unavailable" : "ok",
+    status: errors.length ? "partial_or_unavailable" : complete ? "ok" : "incomplete",
     pages, scanned_rows: scanned, in_window_rows: inWindow,
     complete_24h_scan: complete,
     platforms: [...platformStats.values()].sort((a, b) => a.platform.localeCompare(b.platform)),
