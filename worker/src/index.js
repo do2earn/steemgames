@@ -83,7 +83,7 @@ async function verifyPlatformReportRequest(body) {
   return null;
 }
 
-async function generateSteemPlatformReport(db) {
+async function generateSteemPlatformReport(db, onProgress = () => {}) {
   const endMs = Date.now();
   const startMs = endMs - 24 * 60 * 60 * 1000;
   const platformsResult = await db.prepare(
@@ -91,6 +91,7 @@ async function generateSteemPlatformReport(db) {
   ).all();
   const platforms = platformsResult.results || [];
   if (!platforms.length) throw Error("NO_ACTIVE_PLATFORMS");
+  onProgress(8, "Loaded active platform records and their database PID lists.");
 
   const pidOwners = new Map();
   for (const platform of platforms) {
@@ -153,12 +154,16 @@ async function generateSteemPlatformReport(db) {
     }
     scanned += rows.length;
     offset += rows.length;
+    const coveredMs = Math.max(0, Math.min(24 * 60 * 60 * 1000, endMs - oldestInPage));
+    const scanPercent = 12 + Math.round((coveredMs / (24 * 60 * 60 * 1000)) * 54);
+    onProgress(Math.min(66, scanPercent), "Scanning SteemWorld feed: " + scanned.toLocaleString("en-US") + " rows checked; covered the last " + Math.max(0, Math.min(24, Math.round(coveredMs / 3600000))) + " hours.");
     if (oldestInPage < startMs || rows.length < limit) { finished = true; break; }
   }
 
   if (!finished) throw Error("STEEMWORLD_SCAN_LIMIT_REACHED");
   const periodStart = new Date(startMs).toISOString();
   const periodEnd = new Date(endMs).toISOString();
+  onProgress(70, "The 24-hour feed scan is complete. Saving platform statistics to D1.");
   const updates = platforms.map(platform => {
     const value = counts.get(Number(platform.id));
     return db.prepare(
@@ -166,6 +171,7 @@ async function generateSteemPlatformReport(db) {
     ).bind(value.posts, value.authors.size, periodStart, periodEnd, Number(platform.id));
   });
   await db.batch(updates);
+  onProgress(82, "Platform statistics saved. Reading the updated records back from D1.");
 
   // Build the report from the persisted D1 records, not from in-memory scan data.
   const savedResult = await db.prepare(
@@ -173,6 +179,7 @@ async function generateSteemPlatformReport(db) {
   ).all();
   const savedPlatforms = savedResult.results || [];
   if (savedPlatforms.length !== platforms.length) throw Error("PLATFORM_DATABASE_READBACK_INCOMPLETE");
+  onProgress(88, "D1 read-back complete. Preparing the sorted report records.");
 
   return {
     period_start: periodStart,
@@ -304,15 +311,32 @@ export default {
         if (Number(nonceResult.meta?.changes || 0) !== 1) {
           return json(request, { success: false, error: "ADMIN_REQUEST_REPLAYED" }, 409);
         }
-        let report;
-        try {
-          report = await generateSteemPlatformReport(env.DB);
-        } catch (error) {
-          const code = error instanceof Error ? error.message : "PLATFORM_REPORT_FAILED";
-          console.error("Steem Platforms report generation failed", { code });
-          return json(request, { success: false, error: code }, 502);
-        }
-        return json(request, { success: true, report });
+
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream({
+          start(controller) {
+            const send = value => controller.enqueue(encoder.encode(JSON.stringify(value) + "\n"));
+            (async () => {
+              try {
+                send({ type: "progress", percent: 5, stage: "Admin signature verified. Loading platform records from D1." });
+                const report = await generateSteemPlatformReport(env.DB, (percent, stage) =>
+                  send({ type: "progress", percent, stage })
+                );
+                send({ type: "result", success: true, report });
+              } catch (error) {
+                const code = error instanceof Error ? error.message : "PLATFORM_REPORT_FAILED";
+                console.error("Steem Platforms report generation failed", { code });
+                send({ type: "error", success: false, error: code });
+              } finally {
+                controller.close();
+              }
+            })();
+          }
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "no-store", ...corsHeaders(request) }
+        });
       }
 
       if (url.pathname === "/api/account") {
