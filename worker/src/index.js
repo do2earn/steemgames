@@ -83,7 +83,7 @@ async function verifyPlatformReportRequest(body) {
   return null;
 }
 
-async function auditReferenceSpeemPost(feedKeys, startMs, endMs) {
+async function auditReferenceSpeemPost(feedKeys, speemFeedKeys, startMs, endMs) {
   const author = "aviral123";
   const permlink = "steem-video-i-ground-the-lentils-in-the-machine";
   const endpoint = "https://sds.steemworld.org/posts_api/getPost/" +
@@ -109,7 +109,9 @@ async function auditReferenceSpeemPost(feedKeys, startMs, endMs) {
       : Date.parse(String(createdValue || ""));
     const rawApp = String(metadata?.app || "").trim();
     const inWindow = Number.isFinite(createdMs) && createdMs >= startMs && createdMs <= endMs;
-    const inFeed = feedKeys.has(author + "/" + permlink);
+    const referenceKey = author + "/" + permlink;
+    const inFeed = feedKeys.has(referenceKey);
+    const inSpeemFeed = speemFeedKeys.has(referenceKey);
     return {
       status: "ok",
       author: String(post.author || author),
@@ -119,7 +121,8 @@ async function auditReferenceSpeemPost(feedKeys, startMs, endMs) {
       app: rawApp || null,
       normalized_app: normalizeSteemApp(rawApp) || null,
       parent_author: post.parent_author ?? null,
-      present_in_active_feed: inFeed
+      present_in_active_feed: inFeed,
+      present_with_speem_app: inSpeemFeed
     };
   } catch (error) {
     return { status: "request_failed", error: error instanceof Error ? error.message : "unknown" };
@@ -141,6 +144,63 @@ function collectJsonStrings(value, output = []) {
   else if (value && typeof value === "object") for (const item of Object.values(value)) collectJsonStrings(item, output);
   return output;
 }
+function platformPidMatchesPublisherContext(text, pid) {
+  const value = String(text || "");
+  const needle = String(pid || "").trim();
+  if (!needle || needle.length < 3) return false;
+  const escaped = needle.replace(/[.*+?^\${}()|[\]\\]/g, "\\function collectJsonStrings(value, output = []) {
+  if (typeof value === "string") output.push(value);
+  else if (Array.isArray(value)) for (const item of value) collectJsonStrings(item, output);
+  else if (value && typeof value === "object") for (const item of Object.values(value)) collectJsonStrings(item, output);
+  return output;
+}
+");
+  const marker = "(?:posted|published|created|uploaded|shared)\\s+(?:with|via|using|from|on)\\s+(?:the\\s+)?";
+  return new RegExp(marker + "\\[?" + escaped + "\\]?(?=$|[^a-z0-9])", "i").test(value);
+}
+
+function classifyPlatformSignals(metadata, body, pidEntries) {
+  const appHits = new Set();
+  const metadataOtherHits = new Set();
+  const bodyMentionHits = new Set();
+  const bodyPublisherHits = new Set();
+  const rawApp = String(metadata?.app || "").trim();
+  const normalizedApp = normalizeSteemApp(rawApp);
+  const metadataWithoutApp = metadata && typeof metadata === "object" && !Array.isArray(metadata)
+    ? Object.fromEntries(Object.entries(metadata).filter(([key]) => key.toLowerCase() !== "app"))
+    : metadata;
+  const metadataOtherText = metadataWithoutApp && typeof metadataWithoutApp === "object"
+    ? collectJsonStrings(metadataWithoutApp).join(" ")
+    : "";
+  const bodyText = String(body || "");
+  for (const entry of pidEntries) {
+    if (normalizedApp && normalizedApp === entry.pid) appHits.add(entry.platform_id);
+    if (metadataOtherText && platformPidMatchesText(metadataOtherText, entry.pid)) metadataOtherHits.add(entry.platform_id);
+    if (bodyText && platformPidMatchesText(bodyText, entry.pid)) bodyMentionHits.add(entry.platform_id);
+    if (bodyText && platformPidMatchesPublisherContext(bodyText, entry.pid)) bodyPublisherHits.add(entry.platform_id);
+  }
+  const methodConflict = (appHits.size > 0 && bodyPublisherHits.size > 0 &&
+      (appHits.size !== bodyPublisherHits.size || [...appHits].some(id => !bodyPublisherHits.has(id)))) ||
+    (appHits.size === 0 && metadataOtherHits.size > 0 && bodyPublisherHits.size > 0 &&
+      (metadataOtherHits.size !== bodyPublisherHits.size || [...metadataOtherHits].some(id => !bodyPublisherHits.has(id)));
+  const resolvedHits = appHits.size ? appHits : bodyPublisherHits.size ? bodyPublisherHits : metadataOtherHits;
+  let attributionStatus = "unmatched";
+  let platformId = null;
+  let evidenceMethod = "none";
+  if (methodConflict) attributionStatus = "conflict";
+  else if (resolvedHits.size > 1) attributionStatus = "ambiguous";
+  else if (resolvedHits.size === 1) {
+    attributionStatus = "attributed";
+    platformId = [...resolvedHits][0];
+    evidenceMethod = appHits.size ? "json_metadata.app" : bodyPublisherHits.size ? "body_publisher_marker" : "json_metadata_other";
+  }
+  return {
+    raw_app: rawApp || null, app_hits: appHits, metadata_other_hits: metadataOtherHits,
+    metadata_hits: new Set([...appHits, ...metadataOtherHits]), body_hits: bodyMentionHits,
+    body_publisher_hits: bodyPublisherHits, all_hits: new Set([...appHits, ...metadataOtherHits, ...bodyMentionHits]),
+    attribution_status: attributionStatus, platform_id: platformId, evidence_method: evidenceMethod, method_conflict: methodConflict
+  };
+}
 
 async function auditPlatformContentSignals(platforms, startMs, endMs) {
   const pidEntries = [];
@@ -151,7 +211,8 @@ async function auditPlatformContentSignals(platforms, startMs, endMs) {
     }
   }
   const platformStats = new Map(platforms.map(platform => [Number(platform.id), {
-    platform: platform.name, metadata_matches: 0, body_matches: 0, combined_matches: 0,
+    platform: platform.name, app_matches: 0, metadata_matches: 0, body_matches: 0,
+    body_publisher_matches: 0, combined_matches: 0,
     conflicts: 0, ambiguous: 0, attributed: 0, unmatched: 0
   }]));
   const appEndpoints = ["https://api.steemit.com", "https://api.justyy.com", "https://steemd.steemworld.org"];
@@ -216,61 +277,46 @@ async function auditPlatformContentSignals(platforms, startMs, endMs) {
       if (typeof metadata === "string") {
         try { metadata = JSON.parse(metadata); } catch { metadata = null; }
       }
-      const metadataText = metadata && typeof metadata === "object" ? collectJsonStrings(metadata).join(" ") : "";
-      const body = String(post.body || "");
-      const metadataHits = new Set();
-      const bodyHits = new Set();
-      for (const entry of pidEntries) {
-        if (platformPidMatchesText(metadataText, entry.pid)) metadataHits.add(entry.platform_id);
-        if (platformPidMatchesText(body, entry.pid)) bodyHits.add(entry.platform_id);
-      }
-      const allHits = new Set([...metadataHits, ...bodyHits]);
-      const methodConflict = metadataHits.size > 0 && bodyHits.size > 0 &&
-        (metadataHits.size !== bodyHits.size || [...metadataHits].some(id => !bodyHits.has(id)));
-      const resolvedHits = metadataHits.size > 0 ? metadataHits : bodyHits;
-      let attributionStatus = "unmatched";
-      let platformId = null;
-      if (methodConflict) attributionStatus = "conflict";
-      else if (resolvedHits.size > 1) attributionStatus = "ambiguous";
-      else if (resolvedHits.size === 1) {
-        attributionStatus = "attributed";
-        platformId = [...resolvedHits][0];
-      }
-
-      for (const id of allHits) {
+      const signals = classifyPlatformSignals(metadata, post.body, pidEntries);
+      const attributionStatus = signals.attribution_status;
+      const platformId = signals.platform_id;
+      for (const id of signals.all_hits) {
         const stat = platformStats.get(id);
         if (!stat) continue;
         stat.combined_matches++;
-        if (metadataHits.has(id)) stat.metadata_matches++;
-        if (bodyHits.has(id)) stat.body_matches++;
-        if (methodConflict) stat.conflicts++;
+        if (signals.app_hits.has(id)) stat.app_matches++;
+        if (signals.metadata_hits.has(id)) stat.metadata_matches++;
+        if (signals.body_hits.has(id)) stat.body_matches++;
+        if (signals.body_publisher_hits.has(id)) stat.body_publisher_matches++;
+        if (attributionStatus === "conflict") stat.conflicts++;
         if (attributionStatus === "ambiguous") stat.ambiguous++;
         if (attributionStatus === "attributed" && platformId === id) stat.attributed++;
       }
-      if (attributionStatus === "unmatched") {
-        for (const stat of platformStats.values()) stat.unmatched += 0;
-      }
       postAttributions.push({
         author, permlink, created: new Date(createdMs).toISOString(),
-        platform_id: platformId, attribution_status: attributionStatus
+        platform_id: platformId, attribution_status: attributionStatus,
+        evidence_method: signals.evidence_method
       });
-
-      const metadataPlatforms = [...metadataHits].map(id => platformStats.get(id)?.platform).filter(Boolean);
-      const bodyPlatforms = [...bodyHits].map(id => platformStats.get(id)?.platform).filter(Boolean);
-      if ((metadataHits.size || bodyHits.size) && examples.length < 25) {
+      const appPlatforms = [...signals.app_hits].map(id => platformStats.get(id)?.platform).filter(Boolean);
+      const metadataPlatforms = [...signals.metadata_hits].map(id => platformStats.get(id)?.platform).filter(Boolean);
+      const bodyPlatforms = [...signals.body_hits].map(id => platformStats.get(id)?.platform).filter(Boolean);
+      const bodyPublisherPlatforms = [...signals.body_publisher_hits].map(id => platformStats.get(id)?.platform).filter(Boolean);
+      if (signals.all_hits.size && examples.length < 25) {
         examples.push({
-          author, permlink, app: String(metadata?.app || "") || null,
-          metadata_platforms: metadataPlatforms, body_platforms: bodyPlatforms,
-          attribution_status: attributionStatus,
-          conflict: methodConflict, ambiguous: attributionStatus === "ambiguous"
+          author, permlink, app: signals.raw_app,
+          app_platforms: appPlatforms, metadata_platforms: metadataPlatforms,
+          body_platforms: bodyPlatforms, body_publisher_platforms: bodyPublisherPlatforms,
+          attribution_status: attributionStatus, evidence_method: signals.evidence_method,
+          conflict: signals.method_conflict, ambiguous: attributionStatus === "ambiguous"
         });
       }
       if (key === referenceKey) {
         referencePost = {
           author, permlink, created: new Date(createdMs).toISOString(),
-          app: String(metadata?.app || "") || null,
+          app: signals.raw_app, app_platforms: appPlatforms,
           metadata_platforms: metadataPlatforms, body_platforms: bodyPlatforms,
-          attribution_status: attributionStatus,
+          body_publisher_platforms: bodyPublisherPlatforms,
+          attribution_status: attributionStatus, evidence_method: signals.evidence_method,
           platform: platformId === null ? null : (platformStats.get(platformId)?.platform || null)
         };
       }
@@ -296,7 +342,12 @@ async function auditPlatformContentSignals(platforms, startMs, endMs) {
       attributed: postAttributions.filter(item => item.attribution_status === "attributed").length,
       conflicts: postAttributions.filter(item => item.attribution_status === "conflict").length,
       ambiguous: postAttributions.filter(item => item.attribution_status === "ambiguous").length,
-      unmatched: postAttributions.filter(item => item.attribution_status === "unmatched").length
+      unmatched: postAttributions.filter(item => item.attribution_status === "unmatched").length,
+      by_evidence: {
+        json_metadata_app: postAttributions.filter(item => item.evidence_method === "json_metadata.app").length,
+        body_publisher_marker: postAttributions.filter(item => item.evidence_method === "body_publisher_marker").length,
+        json_metadata_other: postAttributions.filter(item => item.evidence_method === "json_metadata_other").length
+      }
     },
     reference_post: referencePost,
     post_attributions: postAttributions,
@@ -450,27 +501,19 @@ async function generateSteemPlatformReport(db, onProgress = () => {}) {
         }
       }
 
-      // Main report attribution uses database PID signals from JSON metadata and body.
-      // Conflicting methods and multi-platform matches are deliberately excluded.
+      // Prefer explicit publisher app IDs. Body text is attribution evidence only
+      // when it uses a publisher context such as "Posted with [Platform]".
+      // Generic mentions of platform names remain diagnostic, not attribution.
       if (!/^[a-z][a-z0-9.-]{1,14}[a-z0-9]$/.test(author)) continue;
-      const metadataText = metadata && typeof metadata === "object" ? collectJsonStrings(metadata).join(" ") : "";
       const bodyText = bodyIndex === null ? "" : String(row[bodyIndex] || "");
-      const metadataHits = new Set();
-      const bodyHits = new Set();
-      for (const entry of pidEntries) {
-        if (platformPidMatchesText(metadataText, entry.pid)) metadataHits.add(entry.platform_id);
-        if (bodyText && platformPidMatchesText(bodyText, entry.pid)) bodyHits.add(entry.platform_id);
+      const signals = classifyPlatformSignals(metadata, bodyText, pidEntries);
+      if (signals.attribution_status === "conflict") { contentMethodConflicts++; continue; }
+      if (signals.attribution_status === "ambiguous") { ambiguousPlatformSignals++; continue; }
+      if (signals.attribution_status !== "attributed" || !Number.isInteger(signals.platform_id)) {
+        unmatchedContentRows++;
+        continue;
       }
-      const metadataHasSignal = metadataHits.size > 0;
-      const bodyHasSignal = bodyHits.size > 0;
-      const methodsDisagree = metadataHasSignal && bodyHasSignal &&
-        (metadataHits.size !== bodyHits.size || [...metadataHits].some(id => !bodyHits.has(id)));
-      if (methodsDisagree) { contentMethodConflicts++; continue; }
-      const resolvedHits = metadataHasSignal ? metadataHits : bodyHits;
-      if (resolvedHits.size > 1) { ambiguousPlatformSignals++; continue; }
-      if (resolvedHits.size === 0) { unmatchedContentRows++; continue; }
-      const platformId = [...resolvedHits][0];
-      const bucket = counts.get(platformId);
+      const bucket = counts.get(signals.platform_id);
       if (!bucket) continue;
       bucket.posts++;
       bucket.authors.add(author);
@@ -492,11 +535,15 @@ async function generateSteemPlatformReport(db, onProgress = () => {}) {
   let supplementalConflicts = 0;
   let supplementalAmbiguous = 0;
   let supplementalUnmatched = 0;
+  let createdScanFeedOverlaps = 0;
+  let createdScanNewCandidates = 0;
   const seenCombinedPosts = new Set(seenFeedPosts);
   if (contentScanComplete) {
     for (const item of auditPostAttributions) {
       const key = String(item.author || "").toLowerCase() + "/" + String(item.permlink || "");
-      if (!item.author || !item.permlink || seenCombinedPosts.has(key)) continue;
+      if (!item.author || !item.permlink) continue;
+      if (seenCombinedPosts.has(key)) { createdScanFeedOverlaps++; continue; }
+      createdScanNewCandidates++;
       seenCombinedPosts.add(key);
       if (item.attribution_status === "conflict") { supplementalConflicts++; continue; }
       if (item.attribution_status === "ambiguous") { supplementalAmbiguous++; continue; }
@@ -511,7 +558,7 @@ async function generateSteemPlatformReport(db, onProgress = () => {}) {
       supplementalPostsAdded++;
     }
   }
-  const referenceSpeemPost = await auditReferenceSpeemPost(speemFeedKeys, startMs, endMs);
+  const referenceSpeemPost = await auditReferenceSpeemPost(seenFeedPosts, speemFeedKeys, startMs, endMs);
   if (referenceSpeemPost.status === "ok") {
     const referenceKey = String(referenceSpeemPost.author || "aviral123").toLowerCase() + "/" + String(referenceSpeemPost.permlink || "steem-video-i-ground-the-lentils-in-the-machine");
     referenceSpeemPost.present_in_content_scan = auditPostAttributions.some(item =>
@@ -559,7 +606,7 @@ async function generateSteemPlatformReport(db, onProgress = () => {}) {
       parent_author_column_available: parentAuthorColumnAvailable,
       body_column_available: bodyColumnAvailable,
       content_attribution: {
-        method: "database PID matching across JSON metadata and body",
+        method: "publisher app ID, explicit publisher markers, and supporting JSON metadata signals",
         body_signal_available: bodyColumnAvailable === true,
         conflicts_excluded: contentMethodConflicts,
         ambiguous_rows_excluded: ambiguousPlatformSignals,
@@ -570,6 +617,8 @@ async function generateSteemPlatformReport(db, onProgress = () => {}) {
         supplemental_conflicts_excluded: supplementalConflicts,
         supplemental_ambiguous_excluded: supplementalAmbiguous,
         supplemental_unmatched: supplementalUnmatched,
+        created_scan_feed_overlaps: createdScanFeedOverlaps,
+        created_scan_new_candidates: createdScanNewCandidates,
         combined_unique_posts: seenCombinedPosts.size
       },
       platforms: [...diagnosticPlatforms.values()],
