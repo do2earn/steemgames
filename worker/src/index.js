@@ -107,14 +107,17 @@ async function generateSteemPlatformReport(db) {
 
   const counts = new Map(platforms.map(platform => [Number(platform.id), { posts: 0, authors: new Set() }]));
   const limit = 1000;
-  const maxPages = 50;
+  const maxPages = 20;
+  const scanDeadline = Date.now() + 25000;
   let offset = 0;
   let scanned = 0;
   let finished = false;
 
   for (let page = 0; page < maxPages; page++) {
+    const remainingMs = scanDeadline - Date.now();
+    if (remainingMs <= 0) throw Error("STEEMWORLD_SCAN_TIMEOUT");
     const endpoint = "https://sds.steemworld.org/feeds_api/getActivePostsByCreated/null/0/" + limit + "/" + offset;
-    const response = await fetch(endpoint, { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(15000) });
+    const response = await fetch(endpoint, { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(Math.min(10000, remainingMs)) });
     if (!response.ok) throw Error("STEEMWORLD_HTTP_" + response.status);
     const data = await response.json();
     const result = data?.result;
