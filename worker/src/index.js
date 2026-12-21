@@ -119,7 +119,7 @@ async function auditReferenceSpeemPost(feedKeys, startMs, endMs) {
       app: rawApp || null,
       normalized_app: normalizeSteemApp(rawApp) || null,
       parent_author: post.parent_author ?? null,
-      present_in_active_feed_samples: inFeed
+      present_in_active_feed: inFeed
     };
   } catch (error) {
     return { status: "request_failed", error: error instanceof Error ? error.message : "unknown" };
