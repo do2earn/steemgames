@@ -87,7 +87,7 @@ async function generateSteemPlatformReport(db) {
   const endMs = Date.now();
   const startMs = endMs - 24 * 60 * 60 * 1000;
   const platformsResult = await db.prepare(
-    "SELECT id, pids, name, url, logo, type FROM steemplatforms WHERE is_active = 1 ORDER BY name COLLATE NOCASE ASC"
+    "SELECT id, pids, name, url, logo, type, features, developers, curators FROM steemplatforms WHERE is_active = 1 ORDER BY name COLLATE NOCASE ASC"
   ).all();
   const platforms = platformsResult.results || [];
   if (!platforms.length) throw Error("NO_ACTIVE_PLATFORMS");
@@ -166,16 +166,21 @@ async function generateSteemPlatformReport(db) {
     ).bind(value.posts, value.authors.size, periodStart, periodEnd, Number(platform.id));
   });
   await db.batch(updates);
+
+  // Build the report from the persisted D1 records, not from in-memory scan data.
+  const savedResult = await db.prepare(
+    "SELECT id, name, url, logo, type, features, developers, curators, posts, authors, period_start, period_end, updated_at FROM steemplatforms WHERE is_active = 1 ORDER BY COALESCE(posts, 0) DESC, name COLLATE NOCASE ASC"
+  ).all();
+  const savedPlatforms = savedResult.results || [];
+  if (savedPlatforms.length !== platforms.length) throw Error("PLATFORM_DATABASE_READBACK_INCOMPLETE");
+
   return {
     period_start: periodStart,
     period_end: periodEnd,
     source: "SteemWorld getActivePostsByCreated",
     coverage: "active posts only",
     scanned_posts: scanned,
-    platforms: platforms.map(platform => {
-      const value = counts.get(Number(platform.id));
-      return { id: Number(platform.id), name: platform.name, url: platform.url, logo: platform.logo, type: platform.type, posts: value.posts, authors: value.authors.size };
-    })
+    platforms: savedPlatforms
   };
 }
 
