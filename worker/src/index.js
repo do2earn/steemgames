@@ -126,6 +126,145 @@ async function auditReferenceSpeemPost(feedKeys, startMs, endMs) {
   }
 }
 
+
+function platformPidMatchesText(text, pid) {
+  const value = String(text || "");
+  const needle = String(pid || "").trim().toLowerCase();
+  if (!needle || needle.length < 3) return false;
+  const escaped = needle.replace(/[.*+?^\${}()|[\]\\]/g, "\\async function generateSteemPlatformReport(db, onProgress = () => {}) {");
+  return new RegExp("(^|[^a-z0-9])" + escaped + "(?=$|[^a-z0-9])", "i").test(value);
+}
+
+function collectJsonStrings(value, output = []) {
+  if (typeof value === "string") output.push(value);
+  else if (Array.isArray(value)) for (const item of value) collectJsonStrings(item, output);
+  else if (value && typeof value === "object") for (const item of Object.values(value)) collectJsonStrings(item, output);
+  return output;
+}
+
+async function auditPlatformContentSignals(platforms, startMs, endMs) {
+  const pidEntries = [];
+  for (const platform of platforms) {
+    for (const pid of decodePlatformPids(platform.pids)) {
+      const normalized = normalizeSteemApp(pid);
+      if (normalized.length >= 3) pidEntries.push({ platform_id: Number(platform.id), platform: platform.name, pid: normalized });
+    }
+  }
+  const platformStats = new Map(platforms.map(platform => [Number(platform.id), {
+    platform: platform.name, metadata_matches: 0, body_matches: 0, combined_matches: 0, conflicts: 0
+  }]));
+  const appEndpoints = ["https://api.steemit.com", "https://api.justyy.com", "https://steemd.steemworld.org"];
+  const deadline = Date.now() + 12000;
+  const maxPages = 20;
+  const pageSize = 100;
+  let cursor = { author: "", permlink: "" };
+  let scanned = 0, inWindow = 0, pages = 0, complete = false, errors = [];
+  const examples = [];
+  const seen = new Set();
+
+  for (let page = 0; page < maxPages && Date.now() < deadline; page++) {
+    const payload = {
+      jsonrpc: "2.0",
+      method: "condenser_api.get_discussions_by_created",
+      params: [{ tag: "", limit: pageSize, truncate_body: 0, start_author: cursor.author, start_permlink: cursor.permlink }],
+      id: 1
+    };
+    let discussions = null, lastError = null;
+    for (const endpoint of appEndpoints) {
+      try {
+        const response = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(Math.max(1000, Math.min(3500, deadline - Date.now())))
+        });
+        if (!response.ok) throw Error("HTTP_" + response.status);
+        const data = await response.json();
+        if (data?.error) throw Error("RPC_ERROR");
+        if (!Array.isArray(data?.result)) throw Error("INVALID_RPC_RESPONSE");
+        discussions = data.result;
+        break;
+      } catch (error) {
+        lastError = error instanceof Error ? error.message : "unknown";
+      }
+    }
+    if (!discussions) {
+      errors.push(lastError || "RPC_UNAVAILABLE");
+      break;
+    }
+    pages++;
+    if (!discussions.length) { complete = true; break; }
+    scanned += discussions.length;
+    let oldestMs = Infinity;
+    for (const post of discussions) {
+      const author = String(post?.author || "").trim().toLowerCase();
+      const permlink = String(post?.permlink || "").trim();
+      const key = author + "/" + permlink;
+      if (!author || !permlink || seen.has(key)) continue;
+      seen.add(key);
+      const createdMs = Date.parse(String(post.created || ""));
+      if (!Number.isFinite(createdMs)) continue;
+      oldestMs = Math.min(oldestMs, createdMs);
+      if (createdMs < startMs || createdMs > endMs) continue;
+      inWindow++;
+
+      let metadata = post.json_metadata;
+      if (typeof metadata === "string") {
+        try { metadata = JSON.parse(metadata); } catch { metadata = null; }
+      }
+      const metadataText = metadata && typeof metadata === "object" ? collectJsonStrings(metadata).join(" ") : "";
+      const body = String(post.body || "");
+      const metadataHits = new Set();
+      const bodyHits = new Set();
+      for (const entry of pidEntries) {
+        if (platformPidMatchesText(metadataText, entry.pid)) metadataHits.add(entry.platform_id);
+        if (platformPidMatchesText(body, entry.pid)) bodyHits.add(entry.platform_id);
+      }
+      const allHits = new Set([...metadataHits, ...bodyHits]);
+      for (const id of allHits) {
+        const stat = platformStats.get(id);
+        if (!stat) continue;
+        stat.combined_matches++;
+        if (metadataHits.has(id)) stat.metadata_matches++;
+        if (bodyHits.has(id)) stat.body_matches++;
+      }
+      if (allHits.size > 1) {
+        for (const id of allHits) {
+          const stat = platformStats.get(id);
+          if (stat) stat.conflicts++;
+        }
+      }
+      if ((metadataHits.size || bodyHits.size) && examples.length < 25) {
+        examples.push({
+          author, permlink,
+          app: String(metadata?.app || "") || null,
+          metadata_platforms: [...metadataHits].map(id => platformStats.get(id)?.platform).filter(Boolean),
+          body_platforms: [...bodyHits].map(id => platformStats.get(id)?.platform).filter(Boolean),
+          conflict: allHits.size > 1
+        });
+      }
+    }
+    const last = discussions[discussions.length - 1];
+    const nextAuthor = String(last?.author || "").trim().toLowerCase();
+    const nextPermlink = String(last?.permlink || "").trim();
+    if (!nextAuthor || !nextPermlink || (nextAuthor === cursor.author && nextPermlink === cursor.permlink)) {
+      errors.push("PAGINATION_CURSOR_INVALID");
+      break;
+    }
+    cursor = { author: nextAuthor, permlink: nextPermlink };
+    if (oldestMs < startMs || discussions.length < pageSize) { complete = true; break; }
+  }
+
+  return {
+    source: "condenser_api.get_discussions_by_created",
+    status: errors.length ? "partial_or_unavailable" : "ok",
+    pages, scanned_rows: scanned, in_window_rows: inWindow,
+    complete_24h_scan: complete,
+    platforms: [...platformStats.values()].sort((a, b) => a.platform.localeCompare(b.platform)),
+    examples, errors
+  };
+}
+
 async function generateSteemPlatformReport(db, onProgress = () => {}) {
   const endMs = Date.now();
   const startMs = endMs - 24 * 60 * 60 * 1000;
@@ -277,6 +416,7 @@ async function generateSteemPlatformReport(db, onProgress = () => {}) {
 
   if (!finished) throw Error("STEEMWORLD_SCAN_LIMIT_REACHED");
   const referenceSpeemPost = await auditReferenceSpeemPost(speemFeedKeys, startMs, endMs);
+  const contentSignalAudit = await auditPlatformContentSignals(platforms, startMs, endMs);
   const periodStart = new Date(startMs).toISOString();
   const periodEnd = new Date(endMs).toISOString();
   onProgress(70, "The 24-hour feed scan is complete. Saving platform statistics to D1.");
@@ -316,7 +456,8 @@ async function generateSteemPlatformReport(db, onProgress = () => {}) {
       platforms: [...diagnosticPlatforms.values()],
       apps: [...appStats.values()].sort((a, b) => b.rows - a.rows).slice(0, 40),
       speem_samples: speemSamples,
-      reference_speem_post: referenceSpeemPost
+      reference_speem_post: referenceSpeemPost,
+      content_signal_audit: contentSignalAudit
     }
   };
 }
