@@ -149,12 +149,6 @@ function platformPidMatchesPublisherContext(text, pid) {
   const needle = String(pid || "").trim();
   if (!needle || needle.length < 3) return false;
   const escaped = needle.replace(/[.*+?^\${}()|[\]\\]/g, "\\$&");
-  if (typeof value === "string") output.push(value);
-  else if (Array.isArray(value)) for (const item of value) collectJsonStrings(item, output);
-  else if (value && typeof value === "object") for (const item of Object.values(value)) collectJsonStrings(item, output);
-  return output;
-}
-");
   const marker = "(?:posted|published|created|uploaded|shared)\\s+(?:with|via|using|from|on)\\s+(?:the\\s+)?";
   return new RegExp(marker + "\\[?" + escaped + "\\]?(?=$|[^a-z0-9])", "i").test(value);
 }
