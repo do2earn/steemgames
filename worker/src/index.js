@@ -295,7 +295,14 @@ export default {
         if (Number(nonceResult.meta?.changes || 0) !== 1) {
           return json(request, { success: false, error: "ADMIN_REQUEST_REPLAYED" }, 409);
         }
-        const report = await generateSteemPlatformReport(env.DB);
+        let report;
+        try {
+          report = await generateSteemPlatformReport(env.DB);
+        } catch (error) {
+          const code = error instanceof Error ? error.message : "PLATFORM_REPORT_FAILED";
+          console.error("Steem Platforms report generation failed", { code });
+          return json(request, { success: false, error: code }, 502);
+        }
         return json(request, { success: true, report });
       }
 
