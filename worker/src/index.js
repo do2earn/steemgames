@@ -131,7 +131,7 @@ function platformPidMatchesText(text, pid) {
   const value = String(text || "");
   const needle = String(pid || "").trim().toLowerCase();
   if (!needle || needle.length < 3) return false;
-  const escaped = needle.replace(/[.*+?^\${}()|[\]\\]/g, "\\async function generateSteemPlatformReport(db, onProgress = () => {}) {");
+  const escaped = needle.replace(/[.*+?^\${}()|[\]\\]/g, "\\$&");
   return new RegExp("(^|[^a-z0-9])" + escaped + "(?=$|[^a-z0-9])", "i").test(value);
 }
 
