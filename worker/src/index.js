@@ -221,18 +221,15 @@ async function auditPlatformContentSignals(platforms, startMs, endMs) {
         if (platformPidMatchesText(body, entry.pid)) bodyHits.add(entry.platform_id);
       }
       const allHits = new Set([...metadataHits, ...bodyHits]);
+      const methodConflict = metadataHits.size > 0 && bodyHits.size > 0 &&
+        (metadataHits.size !== bodyHits.size || [...metadataHits].some(id => !bodyHits.has(id)));
       for (const id of allHits) {
         const stat = platformStats.get(id);
         if (!stat) continue;
         stat.combined_matches++;
         if (metadataHits.has(id)) stat.metadata_matches++;
         if (bodyHits.has(id)) stat.body_matches++;
-      }
-      if (allHits.size > 1) {
-        for (const id of allHits) {
-          const stat = platformStats.get(id);
-          if (stat) stat.conflicts++;
-        }
+        if (methodConflict) stat.conflicts++;
       }
       if ((metadataHits.size || bodyHits.size) && examples.length < 25) {
         examples.push({
@@ -240,7 +237,8 @@ async function auditPlatformContentSignals(platforms, startMs, endMs) {
           app: String(metadata?.app || "") || null,
           metadata_platforms: [...metadataHits].map(id => platformStats.get(id)?.platform).filter(Boolean),
           body_platforms: [...bodyHits].map(id => platformStats.get(id)?.platform).filter(Boolean),
-          conflict: allHits.size > 1
+          conflict: methodConflict,
+          ambiguous: allHits.size > 1
         });
       }
     }
