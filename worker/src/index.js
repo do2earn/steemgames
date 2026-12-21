@@ -107,6 +107,18 @@ async function generateSteemPlatformReport(db, onProgress = () => {}) {
   }
 
   const counts = new Map(platforms.map(platform => [Number(platform.id), { posts: 0, authors: new Set() }]));
+  const diagnosticPlatforms = new Map(platforms.map(platform => [Number(platform.id), {
+    id: Number(platform.id), name: platform.name, matched_rows: 0,
+    root_posts: 0, replies: 0, unknown_parent_type: 0
+  }]));
+  const appStats = new Map();
+  const speemSamples = [];
+  let inWindowRows = 0;
+  let rootPosts = 0;
+  let replies = 0;
+  let unknownParentRows = 0;
+  let missingAppRows = 0;
+  let invalidMetadataRows = 0;
   const limit = 1000;
   const maxPages = 20;
   const scanDeadline = Date.now() + 25000;
@@ -128,6 +140,7 @@ async function generateSteemPlatformReport(db, onProgress = () => {}) {
     if (!rows.length) { finished = true; break; }
     const indexOf = key => Number.isInteger(cols[key]) ? cols[key] : null;
     const createdIndex = indexOf("created"), authorIndex = indexOf("author"), metadataIndex = indexOf("json_metadata");
+    const parentAuthorIndex = indexOf("parent_author"), permlinkIndex = indexOf("permlink");
     if (createdIndex === null || authorIndex === null || metadataIndex === null) throw Error("STEEMWORLD_REQUIRED_COLUMNS_MISSING");
 
     let oldestInPage = Infinity;
@@ -138,13 +151,65 @@ async function generateSteemPlatformReport(db, onProgress = () => {}) {
       oldestInPage = Math.min(oldestInPage, createdMs);
       if (createdMs < startMs || createdMs > endMs) continue;
 
+      inWindowRows++;
       const author = String(row[authorIndex] || "").trim().replace(/^@+/, "").toLowerCase();
-      if (!/^[a-z][a-z0-9.-]{1,14}[a-z0-9]$/.test(author)) continue;
+      const parentAuthor = parentAuthorIndex === null ? null : String(row[parentAuthorIndex] || "").trim();
+      const contentType = parentAuthorIndex === null ? "unknown" : (parentAuthor ? "reply" : "root");
+      if (contentType === "root") rootPosts++;
+      else if (contentType === "reply") replies++;
+      else unknownParentRows++;
+
       let metadata = row[metadataIndex];
+      let metadataValid = true;
       if (typeof metadata === "string") {
-        try { metadata = JSON.parse(metadata); } catch { continue; }
+        try { metadata = JSON.parse(metadata); }
+        catch { metadataValid = false; invalidMetadataRows++; }
       }
-      const app = normalizeSteemApp(metadata?.app);
+      if (!metadataValid || !metadata || typeof metadata !== "object" || Array.isArray(metadata)) {
+        if (metadataValid) invalidMetadataRows++;
+        metadata = null;
+      }
+
+      const rawApp = String(metadata?.app || "").trim();
+      const app = normalizeSteemApp(rawApp);
+      if (!app) {
+        missingAppRows++;
+      } else {
+        const ownerId = pidOwners.get(app);
+        let appStat = appStats.get(app);
+        if (!appStat) {
+          appStat = { app, rows: 0, root_posts: 0, replies: 0, unknown_parent_type: 0,
+            platform: ownerId ? (platforms.find(item => Number(item.id) === ownerId)?.name || null) : null,
+            matched: ownerId !== undefined && ownerId !== null };
+          appStats.set(app, appStat);
+        }
+        appStat.rows++;
+        if (contentType === "root") appStat.root_posts++;
+        else if (contentType === "reply") appStat.replies++;
+        else appStat.unknown_parent_type++;
+
+        if (ownerId !== undefined && ownerId !== null) {
+          const platformDiagnostic = diagnosticPlatforms.get(ownerId);
+          if (platformDiagnostic) {
+            platformDiagnostic.matched_rows++;
+            if (contentType === "root") platformDiagnostic.root_posts++;
+            else if (contentType === "reply") platformDiagnostic.replies++;
+            else platformDiagnostic.unknown_parent_type++;
+          }
+        }
+        if (app === "speem" && speemSamples.length < 10) {
+          speemSamples.push({
+            author: author || null,
+            permlink: permlinkIndex === null ? null : String(row[permlinkIndex] || "") || null,
+            app: rawApp || null,
+            content_type: contentType,
+            parent_author: parentAuthor
+          });
+        }
+      }
+
+      // Preserve the existing published-counting behavior during this audit.
+      if (!/^[a-z][a-z0-9.-]{1,14}[a-z0-9]$/.test(author)) continue;
       const platformId = pidOwners.get(app);
       if (!app || !platformId) continue;
       const bucket = counts.get(platformId);
@@ -187,7 +252,20 @@ async function generateSteemPlatformReport(db, onProgress = () => {}) {
     source: "SteemWorld getActivePostsByCreated",
     coverage: "active posts only",
     scanned_posts: scanned,
-    platforms: savedPlatforms
+    platforms: savedPlatforms,
+    diagnostics: {
+      scanned_rows: scanned,
+      in_window_rows: inWindowRows,
+      root_posts: rootPosts,
+      replies,
+      unknown_parent_type: unknownParentRows,
+      missing_app_rows: missingAppRows,
+      invalid_metadata_rows: invalidMetadataRows,
+      parent_author_column_available: Object.prototype.hasOwnProperty.call(platformsResult.results?.[0] || {}, "parent_author"),
+      platforms: [...diagnosticPlatforms.values()],
+      apps: [...appStats.values()].sort((a, b) => b.rows - a.rows).slice(0, 40),
+      speem_samples: speemSamples
+    }
   };
 }
 
