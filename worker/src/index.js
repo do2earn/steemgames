@@ -151,7 +151,8 @@ async function auditPlatformContentSignals(platforms, startMs, endMs) {
     }
   }
   const platformStats = new Map(platforms.map(platform => [Number(platform.id), {
-    platform: platform.name, metadata_matches: 0, body_matches: 0, combined_matches: 0, conflicts: 0
+    platform: platform.name, metadata_matches: 0, body_matches: 0, combined_matches: 0,
+    conflicts: 0, ambiguous: 0, attributed: 0, unmatched: 0
   }]));
   const appEndpoints = ["https://api.steemit.com", "https://api.justyy.com", "https://steemd.steemworld.org"];
   const deadline = Date.now() + 12000;
@@ -161,6 +162,9 @@ async function auditPlatformContentSignals(platforms, startMs, endMs) {
   let scanned = 0, inWindow = 0, pages = 0, complete = false, errors = [];
   const examples = [];
   const seen = new Set();
+  const postAttributions = [];
+  let referencePost = null;
+  const referenceKey = "aviral123/steem-video-i-ground-the-lentils-in-the-machine";
 
   for (let page = 0; page < maxPages && Date.now() < deadline; page++) {
     const payload = {
@@ -197,7 +201,7 @@ async function auditPlatformContentSignals(platforms, startMs, endMs) {
     scanned += discussions.length;
     let oldestMs = Infinity;
     for (const post of discussions) {
-      const author = String(post?.author || "").trim().toLowerCase();
+      const author = String(post?.author || "").trim().replace(/^@+/, "").toLowerCase();
       const permlink = String(post?.permlink || "").trim();
       const key = author + "/" + permlink;
       if (!author || !permlink || seen.has(key)) continue;
@@ -223,6 +227,16 @@ async function auditPlatformContentSignals(platforms, startMs, endMs) {
       const allHits = new Set([...metadataHits, ...bodyHits]);
       const methodConflict = metadataHits.size > 0 && bodyHits.size > 0 &&
         (metadataHits.size !== bodyHits.size || [...metadataHits].some(id => !bodyHits.has(id)));
+      const resolvedHits = metadataHits.size > 0 ? metadataHits : bodyHits;
+      let attributionStatus = "unmatched";
+      let platformId = null;
+      if (methodConflict) attributionStatus = "conflict";
+      else if (resolvedHits.size > 1) attributionStatus = "ambiguous";
+      else if (resolvedHits.size === 1) {
+        attributionStatus = "attributed";
+        platformId = [...resolvedHits][0];
+      }
+
       for (const id of allHits) {
         const stat = platformStats.get(id);
         if (!stat) continue;
@@ -230,20 +244,39 @@ async function auditPlatformContentSignals(platforms, startMs, endMs) {
         if (metadataHits.has(id)) stat.metadata_matches++;
         if (bodyHits.has(id)) stat.body_matches++;
         if (methodConflict) stat.conflicts++;
+        if (attributionStatus === "ambiguous") stat.ambiguous++;
+        if (attributionStatus === "attributed" && platformId === id) stat.attributed++;
       }
+      if (attributionStatus === "unmatched") {
+        for (const stat of platformStats.values()) stat.unmatched += 0;
+      }
+      postAttributions.push({
+        author, permlink, created: new Date(createdMs).toISOString(),
+        platform_id: platformId, attribution_status: attributionStatus
+      });
+
+      const metadataPlatforms = [...metadataHits].map(id => platformStats.get(id)?.platform).filter(Boolean);
+      const bodyPlatforms = [...bodyHits].map(id => platformStats.get(id)?.platform).filter(Boolean);
       if ((metadataHits.size || bodyHits.size) && examples.length < 25) {
         examples.push({
-          author, permlink,
-          app: String(metadata?.app || "") || null,
-          metadata_platforms: [...metadataHits].map(id => platformStats.get(id)?.platform).filter(Boolean),
-          body_platforms: [...bodyHits].map(id => platformStats.get(id)?.platform).filter(Boolean),
-          conflict: methodConflict,
-          ambiguous: allHits.size > 1
+          author, permlink, app: String(metadata?.app || "") || null,
+          metadata_platforms: metadataPlatforms, body_platforms: bodyPlatforms,
+          attribution_status: attributionStatus,
+          conflict: methodConflict, ambiguous: attributionStatus === "ambiguous"
         });
+      }
+      if (key === referenceKey) {
+        referencePost = {
+          author, permlink, created: new Date(createdMs).toISOString(),
+          app: String(metadata?.app || "") || null,
+          metadata_platforms: metadataPlatforms, body_platforms: bodyPlatforms,
+          attribution_status: attributionStatus,
+          platform: platformId === null ? null : (platformStats.get(platformId)?.platform || null)
+        };
       }
     }
     const last = discussions[discussions.length - 1];
-    const nextAuthor = String(last?.author || "").trim().toLowerCase();
+    const nextAuthor = String(last?.author || "").trim().replace(/^@+/, "").toLowerCase();
     const nextPermlink = String(last?.permlink || "").trim();
     if (!nextAuthor || !nextPermlink || (nextAuthor === cursor.author && nextPermlink === cursor.permlink)) {
       errors.push("PAGINATION_CURSOR_INVALID");
@@ -259,6 +292,14 @@ async function auditPlatformContentSignals(platforms, startMs, endMs) {
     pages, scanned_rows: scanned, in_window_rows: inWindow,
     complete_24h_scan: complete,
     platforms: [...platformStats.values()].sort((a, b) => a.platform.localeCompare(b.platform)),
+    attribution_summary: {
+      attributed: postAttributions.filter(item => item.attribution_status === "attributed").length,
+      conflicts: postAttributions.filter(item => item.attribution_status === "conflict").length,
+      ambiguous: postAttributions.filter(item => item.attribution_status === "ambiguous").length,
+      unmatched: postAttributions.filter(item => item.attribution_status === "unmatched").length
+    },
+    reference_post: referencePost,
+    post_attributions: postAttributions,
     examples, errors
   };
 }
@@ -443,8 +484,43 @@ async function generateSteemPlatformReport(db, onProgress = () => {}) {
   }
 
   if (!finished) throw Error("STEEMWORLD_SCAN_LIMIT_REACHED");
-  const referenceSpeemPost = await auditReferenceSpeemPost(speemFeedKeys, startMs, endMs);
+  onProgress(68, "Scanning created posts and combining them with the active feed.");
   const contentSignalAudit = await auditPlatformContentSignals(platforms, startMs, endMs);
+  const auditPostAttributions = Array.isArray(contentSignalAudit.post_attributions) ? contentSignalAudit.post_attributions : [];
+  const contentScanComplete = contentSignalAudit.status === "ok" && contentSignalAudit.complete_24h_scan === true;
+  let supplementalPostsAdded = 0;
+  let supplementalConflicts = 0;
+  let supplementalAmbiguous = 0;
+  let supplementalUnmatched = 0;
+  const seenCombinedPosts = new Set(seenFeedPosts);
+  if (contentScanComplete) {
+    for (const item of auditPostAttributions) {
+      const key = String(item.author || "").toLowerCase() + "/" + String(item.permlink || "");
+      if (!item.author || !item.permlink || seenCombinedPosts.has(key)) continue;
+      seenCombinedPosts.add(key);
+      if (item.attribution_status === "conflict") { supplementalConflicts++; continue; }
+      if (item.attribution_status === "ambiguous") { supplementalAmbiguous++; continue; }
+      if (item.attribution_status !== "attributed" || !Number.isInteger(item.platform_id)) {
+        supplementalUnmatched++;
+        continue;
+      }
+      const bucket = counts.get(item.platform_id);
+      if (!bucket) { supplementalUnmatched++; continue; }
+      bucket.posts++;
+      bucket.authors.add(String(item.author).toLowerCase());
+      supplementalPostsAdded++;
+    }
+  }
+  const referenceSpeemPost = await auditReferenceSpeemPost(speemFeedKeys, startMs, endMs);
+  if (referenceSpeemPost.status === "ok") {
+    const referenceKey = String(referenceSpeemPost.author || "aviral123").toLowerCase() + "/" + String(referenceSpeemPost.permlink || "steem-video-i-ground-the-lentils-in-the-machine");
+    referenceSpeemPost.present_in_content_scan = auditPostAttributions.some(item =>
+      (String(item.author || "").toLowerCase() + "/" + String(item.permlink || "")) === referenceKey
+    );
+    referenceSpeemPost.present_in_combined_sources = referenceSpeemPost.present_in_active_feed || referenceSpeemPost.present_in_content_scan;
+    referenceSpeemPost.content_scan_attribution = contentSignalAudit.reference_post || null;
+  }
+  delete contentSignalAudit.post_attributions;
   const periodStart = new Date(startMs).toISOString();
   const periodEnd = new Date(endMs).toISOString();
   onProgress(70, "The 24-hour feed scan is complete. Saving platform statistics to D1.");
@@ -468,8 +544,8 @@ async function generateSteemPlatformReport(db, onProgress = () => {}) {
   return {
     period_start: periodStart,
     period_end: periodEnd,
-    source: "SteemWorld getActivePostsByCreated",
-    coverage: "active posts only",
+    source: "SteemWorld active feed + condenser created-post scan",
+    coverage: contentScanComplete ? "union of active feed rows and complete 24-hour created-post scan; created-post scan may not include replies" : "active feed only; supplemental created-post scan was not complete",
     scanned_posts: scanned,
     platforms: savedPlatforms,
     diagnostics: {
@@ -488,7 +564,13 @@ async function generateSteemPlatformReport(db, onProgress = () => {}) {
         conflicts_excluded: contentMethodConflicts,
         ambiguous_rows_excluded: ambiguousPlatformSignals,
         unmatched_rows: unmatchedContentRows,
-        duplicate_posts_skipped: duplicateFeedRows
+        duplicate_posts_skipped: duplicateFeedRows,
+        supplemental_scan_applied: contentScanComplete,
+        supplemental_posts_added: supplementalPostsAdded,
+        supplemental_conflicts_excluded: supplementalConflicts,
+        supplemental_ambiguous_excluded: supplementalAmbiguous,
+        supplemental_unmatched: supplementalUnmatched,
+        combined_unique_posts: seenCombinedPosts.size
       },
       platforms: [...diagnosticPlatforms.values()],
       apps: [...appStats.values()].sort((a, b) => b.rows - a.rows).slice(0, 40),
